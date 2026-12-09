@@ -16,7 +16,7 @@
 <script src="https://unpkg.com/@babel/standalone@7.23.10/babel.min.js"></script>
 <script type="module" id="firebase-init">
   import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js';
-  import { getFirestore, doc, setDoc, onSnapshot, getDoc } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js';
+  import { getFirestore, doc, setDoc, onSnapshot, getDoc, deleteDoc } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js';
 
   const firebaseConfig = {
     apiKey: "AIzaSyDalpQLRHb1Tp-A1ftRjjmhttPBISpgorI",
@@ -60,6 +60,35 @@
       const snap = await getDoc(doc(db, USER_DOC));
       return snap.exists() ? snap.data() : null;
     } catch(e) { console.warn('Firebase load error:', e); return null; }
+  };
+
+  // ─── IMAGE BANK in the cloud: one small doc per picture + index in the main doc ───
+  const imgDocId=id=>'olga_img_'+String(id).replace(/[^A-Za-z0-9_-]/g,'_');
+  window.fbImgPut=async function(img){
+    try{await setDoc(doc(db,'users/'+imgDocId(img.id)),{id:String(img.id),name:img.name||'',data:img.data,savedAt:Date.now()});return true;}
+    catch(e){console.warn('Firebase image save error:',e);return false;}
+  };
+  window.fbImgGet=async function(id){
+    try{const s=await getDoc(doc(db,'users/'+imgDocId(id)));if(!s.exists())return null;const d=s.data();return{id:String(d.id),name:d.name||'',data:d.data};}
+    catch(e){console.warn('Firebase image load error:',e);return null;}
+  };
+  window.fbImgDelete=async function(id){
+    try{await deleteDoc(doc(db,'users/'+imgDocId(id)));return true;}catch(e){return false;}
+  };
+  window.fbImgIndexGet=async function(){
+    try{
+      const s=await getDoc(doc(db,USER_DOC));
+      let idx={items:[],deleted:[]};
+      const raw=s.exists()?s.data()._imgIndex:null;
+      if(raw){try{const p=JSON.parse(raw);idx={items:p.items||[],deleted:p.deleted||[]};}catch(e){}}
+      return idx;
+    }catch(e){console.warn('Firebase index error:',e);return null;}
+  };
+  window.fbImgIndexUpdate=async function(fn){
+    const idx=await window.fbImgIndexGet();
+    if(!idx)return false;
+    try{await setDoc(doc(db,USER_DOC),{_imgIndex:JSON.stringify(fn(idx))},{merge:true});return true;}
+    catch(e){return false;}
   };
 
   console.log('Firebase ready ✓');
@@ -806,6 +835,92 @@ async function idbDelete(id){
 async function idbClear(){
   try{const db=await openIDB();return new Promise((res)=>{const tx=db.transaction(IDB_STORE,'readwrite');tx.objectStore(IDB_STORE).clear();tx.oncomplete=()=>res(true);tx.onerror=()=>res(false);});}catch{return false;}
 }
+// ─── Image bank: shrink photos + sync with the cloud ───
+function loadImgEl(src){
+  return new Promise((res,rej)=>{
+    const i=new Image();
+    i.onload=()=>res(i);
+    i.onerror=()=>rej(new Error('формат не підтримується (збережи картинку як JPG або PNG)'));
+    i.src=src;
+  });
+}
+async function shrinkImageSrc(src,maxSide=1200,quality=.85){
+  const im=await loadImgEl(src);
+  let w=im.naturalWidth,h=im.naturalHeight;
+  const k=Math.min(1,maxSide/Math.max(w,h));
+  w=Math.round(w*k);h=Math.round(h*k);
+  let out='';
+  for(let a=0;a<5;a++){
+    const c=document.createElement('canvas');c.width=w;c.height=h;
+    const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,w,h);g.drawImage(im,0,0,w,h);
+    out=c.toDataURL('image/jpeg',quality);
+    if(out.length<700000)break; // Firestore doc limit is 1 MB
+    w=Math.round(w*.8);h=Math.round(h*.8);quality=Math.max(.6,quality-.07);
+  }
+  return out;
+}
+async function fileToBankImage(file){
+  const url=URL.createObjectURL(file);
+  try{
+    const data=await shrinkImageSrc(url);
+    return{id:'img_'+Date.now().toString(36)+Math.random().toString(36).slice(2,7),name:file.name.replace(/\.[^.]+$/,''),data};
+  }finally{URL.revokeObjectURL(url);}
+}
+async function pushImageToCloud(img,setState){
+  if(!window.fbImgPut){setState('fail');return;}
+  setState('syncing');
+  const ok=await window.fbImgPut(img);
+  if(!ok){setState('fail');return;}
+  const ok2=await window.fbImgIndexUpdate(x=>({...x,items:[...x.items.filter(i=>String(i.id)!==String(img.id)),{id:String(img.id),name:img.name||''}]}));
+  setState(ok2?'ok':'fail');
+}
+async function removeImageFromCloud(id,setState){
+  if(!window.fbImgDelete)return;
+  await window.fbImgDelete(id);
+  const ok=await window.fbImgIndexUpdate(x=>({items:x.items.filter(i=>String(i.id)!==String(id)),deleted:[...x.deleted.filter(d=>String(d)!==String(id)),String(id)].slice(-500)}));
+  setState(ok?'ok':'fail');
+}
+// merge: cloud -> this device, and this device -> cloud
+async function syncBankWithCloud(setImgs,setState){
+  let tries=0;
+  while(!window.fbImgIndexGet&&tries<40){await new Promise(r=>setTimeout(r,200));tries++;}
+  if(!window.fbImgIndexGet){setState('fail');return;}
+  setState('syncing');
+  let failed=false;
+  try{
+    const idx=await window.fbImgIndexGet();
+    if(!idx){setState('fail');return;}
+    const del=new Set(idx.deleted.map(String));
+    let local=await idbGetAll();
+    for(const img of local){if(del.has(String(img.id)))await idbDelete(img.id);}
+    local=local.filter(i=>!del.has(String(i.id)));
+    const have=new Set(local.map(i=>String(i.id)));
+    for(const it of idx.items){
+      if(del.has(String(it.id))||have.has(String(it.id)))continue;
+      const img=await window.fbImgGet(it.id);
+      if(img&&img.data){await idbPut(img);local.push(img);have.add(String(img.id));setImgs([...local]);}
+      else failed=true;
+    }
+    const cloud=new Set(idx.items.map(i=>String(i.id)));
+    const added=[];
+    for(const img of local){
+      if(cloud.has(String(img.id)))continue;
+      let im=img;
+      if(im.data&&im.data.length>700000){
+        try{im={...im,data:await shrinkImageSrc(im.data)};await idbPut(im);}catch(e){}
+      }
+      if(await window.fbImgPut(im))added.push({id:String(im.id),name:im.name||''});
+      else failed=true;
+    }
+    if(added.length){
+      const ok=await window.fbImgIndexUpdate(x=>({...x,items:[...x.items.filter(i=>!added.some(a=>a.id===String(i.id))),...added]}));
+      if(!ok)failed=true;
+    }
+    setImgs(await idbGetAll());
+    setState(failed?'fail':'ok');
+  }catch(e){console.warn('Bank sync error:',e);setState('fail');}
+}
+
 // Proper UUID v4 (no crypto.randomUUID needed)
 function uuidv4(){
   return'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,c=>{
@@ -2312,31 +2427,65 @@ const LLABELS={safe:'Спокійний',watch:'Прокидається',close:
 const LCLS={safe:'lion-safe',watch:'lion-watch',close:'lion-close',danger:'lion-danger',done:'lion-done'};
 
 // ─── IMAGE BANK MODAL ─────────────────────────────────────────
-function ImageBankModal({bankImages,onClose,onAddImage,onDeleteImage,pickMode,currentImageId,onPick}){
-  function handleUpload(e){
-    Array.from(e.target.files).forEach(file=>{
-      const reader=new FileReader();
-      reader.onload=ev=>onAddImage({id:String(Date.now()+Math.random()),name:file.name.replace(/\.[^.]+$/,''),data:ev.target.result});
-      reader.readAsDataURL(file);
-    });e.target.value='';
+function ImageBankModal({bankImages,onClose,onAddImage,onDeleteImage,pickMode,currentImageId,onPick,cloudState}){
+  const [busy,setBusy]=useState('');
+  async function handleUpload(e){
+    const files=Array.from(e.target.files||[]);e.target.value='';
+    for(let i=0;i<files.length;i++){
+      setBusy(`Додаю ${i+1} з ${files.length}…`);
+      try{await onAddImage(await fileToBankImage(files[i]));}
+      catch(err){alert('Не вдалося додати «'+files[i].name+'»: '+err.message);}
+    }
+    setBusy('');
   }
+  async function handleRestore(e){
+    const f=(e.target.files||[])[0];e.target.value='';
+    if(!f)return;
+    try{
+      const payload=JSON.parse(await f.text());
+      const imgs=(payload.images||[]).filter(i=>i&&i.id!=null&&i.data);
+      if(!imgs.length){alert('У цьому файлі немає картинок.');return;}
+      const have=new Set(bankImages.map(i=>String(i.id)));
+      let n=0;
+      for(let i=0;i<imgs.length;i++){
+        const im=imgs[i];
+        if(have.has(String(im.id)))continue;
+        setBusy(`Відновлюю ${i+1} з ${imgs.length}…`);
+        let data=im.data;
+        try{data=await shrinkImageSrc(im.data);}catch(err){}
+        await onAddImage({id:String(im.id),name:im.name||'',data});n++;
+      }
+      alert(n?`Відновлено картинок: ${n}`:'Усі картинки з файлу вже є в банку.');
+    }catch(err){alert('Помилка відновлення: '+err.message);}
+    setBusy('');
+  }
+  const cloudMsg={
+    syncing:['rgba(245,230,200,.5)','☁ Синхронізую з хмарою…'],
+    ok:['rgba(93,187,126,.85)','☁ Картинки збережені в хмарі — з’являться на всіх пристроях'],
+    fail:['rgba(232,120,80,.95)','⚠ Хмара не відповідає — картинки поки що лише на цьому пристрої']
+  }[cloudState];
   return(<div className="bank-overlay" onClick={e=>e.target===e.currentTarget&&onClose()}>
     <div className="bank-card">
       <h2>🖼 Банк картинок</h2>
       <div className="bank-subtitle">{pickMode?'Клікни на картинку — стане таємним фоном пазла.':'Завантажуй картинки. При створенні проекту рандомна призначається автоматично.'}</div>
+      {cloudMsg&&<div style={{fontSize:'.72rem',color:cloudMsg[0],marginTop:'-.8rem',marginBottom:'1rem'}}>{cloudMsg[1]}</div>}
       {bankImages.length===0?<div className="bank-empty">🖼<br/>Банк порожній.<br/>Завантаж картинки — референси, фото готових робіт, натхнення.</div>
         :<div className="bank-grid">{bankImages.map(img=>(
-          <div key={img.id} className={`bank-thumb${currentImageId===img.id?' selected':''}`} onClick={()=>pickMode&&onPick(img.id)}>
+          <div key={img.id} className={`bank-thumb${String(currentImageId)===String(img.id)?' selected':''}`} onClick={()=>pickMode&&onPick(img.id)}>
             <img src={img.data} alt={img.name}/>
             <div className="bank-thumb-name">{img.name}</div>
-            {currentImageId===img.id&&<div className="bank-thumb-check">✓</div>}
+            {String(currentImageId)===String(img.id)&&<div className="bank-thumb-check">✓</div>}
             {!pickMode&&<button className="bank-thumb-del" onClick={e=>{e.stopPropagation();onDeleteImage(img.id);}}>✕</button>}
           </div>))}</div>}
       <div className="bank-footer">
-        <label className="bank-upload-label">📷 Додати картинки<input type="file" accept="image/*" multiple style={{display:'none'}} onChange={handleUpload}/></label>
+        <div style={{display:'flex',gap:'.6rem',flexWrap:'wrap'}}>
+          <label className="bank-upload-label">📷 Додати картинки<input type="file" accept="image/*" multiple style={{display:'none'}} onChange={handleUpload}/></label>
+          {!pickMode&&<label className="bank-upload-label" title="Файл znaydi-leva-backup-….json">📂 З резервної копії<input type="file" accept=".json,application/json" style={{display:'none'}} onChange={handleRestore}/></label>}
+        </div>
         {pickMode&&currentImageId&&<button className="puzzle-regen-btn" style={{fontSize:'.8rem',padding:'.38rem 1rem'}} onClick={()=>onPick(null)}>✕ прибрати фото</button>}
         <button className="btn-secondary" onClick={onClose}>Закрити</button>
       </div>
+      {busy&&<div className="bank-pick-hint">{busy}</div>}
       {pickMode&&<div className="bank-pick-hint">Картинка прихована до відкриття шматочків пазла</div>}
     </div>
   </div>);
@@ -4423,6 +4572,8 @@ function App(){
   },[]);
   const [bankImages,setBankImages]=useState([]);
   const [bankLoaded,setBankLoaded]=useState(false);
+  const [cloudState,setCloudState]=useState('');
+  const cloudQ=useRef(Promise.resolve());
   const [showBank,setShowBank]=useState(false);
   const [pickProjectId,setPickProjectId]=useState(null);
   const [showArchive,setShowArchive]=useState(false);
@@ -4750,7 +4901,10 @@ function App(){
 
   // Load images from IndexedDB on mount
   useEffect(()=>{
-    idbGetAll().then(imgs=>{setBankImages(imgs);setBankLoaded(true);});
+    idbGetAll().then(imgs=>{
+      setBankImages(imgs);setBankLoaded(true);
+      syncBankWithCloud(setBankImages,setCloudState);
+    });
   },[]);
 
   const dragProjId=useRef(null);
@@ -4914,11 +5068,13 @@ function App(){
   }
   async function handleAddBankImage(img){
     await idbPut(img);
-    setBankImages(prev=>[...prev,img]);
+    setBankImages(prev=>[...prev.filter(i=>String(i.id)!==String(img.id)),img]);
+    cloudQ.current=cloudQ.current.then(()=>pushImageToCloud(img,setCloudState)).catch(()=>{});
   }
   async function handleDeleteBankImage(imgId){
     await idbDelete(imgId);
     setBankImages(prev=>prev.filter(i=>i.id!==imgId));
+    cloudQ.current=cloudQ.current.then(()=>removeImageFromCloud(imgId,setCloudState)).catch(()=>{});
     const up=projects.map(p=>p.imageId===imgId?{...p,imageId:null}:p);setProjects(up);save(up);
   }
   function handlePickImage(imgId){
@@ -5163,6 +5319,7 @@ function App(){
         onClose={()=>{setShowBank(false);setPickProjectId(null);}}
         onAddImage={handleAddBankImage}
         onDeleteImage={handleDeleteBankImage}
+        cloudState={cloudState}
         pickMode={!!pickProjectId}
         currentImageId={pickProjectId?projects.find(p=>p.id===pickProjectId)?.imageId||null:null}
         onPick={handlePickImage}
